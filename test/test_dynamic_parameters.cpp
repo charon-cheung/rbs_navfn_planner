@@ -421,8 +421,12 @@ TEST(NavfnTest, PublishesRawAndReturnsTheSelectedPathForFollowPath)
   rbs_navfn_planner::NavfnPlanner planner;
   planner.configure(node, "GridBased", nullptr, costmap);
   planner.activate();
+  // The optional refinement alone must still return and publish only the raw plan.
+  ASSERT_FALSE(node->get_parameter("GridBased.enable_stage3").as_bool());
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("GridBased.enable_stage3", true)).successful);
   auto raw = node->create_subscription<Path>("raw_plan", 10, [](Path::ConstSharedPtr) {});
   auto smoothed = node->create_subscription<Path>("smoothed_plan", 10, [](Path::ConstSharedPtr) {});
+  auto stage_2 = node->create_subscription<Path>("stage_2_plan", 10, [](Path::ConstSharedPtr) {});
   auto wait_until = [](auto ready) {
       const auto deadline = std::chrono::steady_clock::now() + 3s;
       while (!ready()) {
@@ -432,13 +436,14 @@ TEST(NavfnTest, PublishesRawAndReturnsTheSelectedPathForFollowPath)
       return true;
     };
   ASSERT_TRUE(wait_until([&] {
-        return node->count_subscribers("raw_plan") && node->count_subscribers("smoothed_plan");
+        return raw->get_publisher_count() && smoothed->get_publisher_count() &&
+               stage_2->get_publisher_count();
     }));
   geometry_msgs::msg::PoseStamped start, goal;
   start.pose.orientation.w = goal.pose.orientation.w = 1.0;
   goal.pose.position.x = 1.0;
   rclcpp::MessageInfo info;
-  Path raw_msg, smooth_msg;
+  Path raw_msg, smooth_msg, stage_2_msg;
   for (bool enabled : {false, true, false}) {
     ASSERT_TRUE(node->set_parameters_atomically({
         rclcpp::Parameter("GridBased.use_astar", enabled),
@@ -448,11 +453,14 @@ TEST(NavfnTest, PublishesRawAndReturnsTheSelectedPathForFollowPath)
     ASSERT_TRUE(wait_until([&] {return raw->take(raw_msg, info);}));
     if (enabled) {
       ASSERT_TRUE(wait_until([&] {return smoothed->take(smooth_msg, info);}));
+      ASSERT_TRUE(wait_until([&] {return stage_2->take(stage_2_msg, info);}));
       EXPECT_EQ(selected, smooth_msg);
+      EXPECT_EQ(selected, stage_2_msg);
       EXPECT_NE(raw_msg.poses.size(), smooth_msg.poses.size());
     } else {
       EXPECT_EQ(selected, raw_msg);
       EXPECT_FALSE(smoothed->take(smooth_msg, info));
+      EXPECT_FALSE(stage_2->take(stage_2_msg, info));
     }
   }
   // Smoothing is off. The cancelled single-pose request must not publish a raw plan.
@@ -460,6 +468,70 @@ TEST(NavfnTest, PublishesRawAndReturnsTheSelectedPathForFollowPath)
   const auto next_plan = planner.createPlan(start, goal, [] {return false;});
   ASSERT_TRUE(wait_until([&] {return raw->take(raw_msg, info);}));
   EXPECT_EQ(raw_msg, next_plan);
+  planner.deactivate();
+  planner.cleanup();
+  costmap->on_cleanup(rclcpp_lifecycle::State());
+}
+
+TEST(NavfnTest, Stage3SwitchSelectsRefinedGeometryAcrossActivation)
+{
+  auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("stage3_switch_test");
+  auto costmap = std::make_shared<nav2_costmap_2d::Costmap2DROS>("stage3_switch_costmap");
+  costmap->on_configure(rclcpp_lifecycle::State());
+  auto * map = costmap->getCostmap();
+  map->resizeMap(200, 200, 0.04, -4.0, -4.0);
+  // A circular inflation field produces a repeatable multi-bend detour.
+  for (unsigned y = 0; y < 200; ++y) {
+    for (unsigned x = 0; x < 200; ++x) {
+      double wx, wy;
+      map->mapToWorld(x, y, wx, wy);
+      const double r = std::hypot(wx, wy);
+      map->setCost(x, y, r < 0.75 ? 254 :
+        static_cast<unsigned char>(252.0 * std::exp(-4.0 * (r - 0.75))));
+    }
+  }
+  node->declare_parameter("GridBased.enable_path_smoothing", true);
+  node->declare_parameter("GridBased.enable_stage3", true);
+  node->declare_parameter("GridBased.use_astar", true);
+  node->declare_parameter("GridBased.use_rdp", true);
+  node->declare_parameter("GridBased.max_smoothing_time_ms", 1000.0);
+  geometry_msgs::msg::PoseStamped start, goal;
+  start.pose.orientation.w = goal.pose.orientation.w = 1.0;
+  start.pose.position.x = -3.2;
+  goal.pose.position.x = 3.2;
+  goal.pose.position.y = 1.0;
+  rbs_navfn_planner::NavfnPlanner planner;
+  planner.configure(node, "GridBased", nullptr, costmap);
+  planner.activate();
+  const auto positions = [&]() {
+      std::vector<geometry_msgs::msg::Point> points;
+      for (const auto & p : planner.createPlan(start, goal, [] {return false;}).poses) {
+        points.push_back(p.pose.position);
+      }
+      return points;
+    };
+  const auto refined = positions();
+  planner.deactivate();
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("GridBased.enable_stage3", false)).successful);
+  planner.activate();
+  const auto baseline = positions();
+  EXPECT_NE(baseline, refined);
+  ASSERT_FALSE(node->set_parameters_atomically({
+      rclcpp::Parameter("GridBased.enable_stage3", true),
+      rclcpp::Parameter("GridBased.output_spacing", -1.0)}).successful);
+  EXPECT_EQ(baseline, positions());
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("GridBased.enable_stage3", true)).successful);
+  EXPECT_EQ(refined, positions());
+  planner.deactivate();
+  ASSERT_TRUE(node->set_parameters_atomically({
+      rclcpp::Parameter("GridBased.enable_path_smoothing", false),
+      rclcpp::Parameter("GridBased.enable_stage3", true)}).successful);
+  planner.activate();
+  const auto raw = positions();
+  EXPECT_NE(raw, refined);
+  EXPECT_NE(raw, baseline);
+  ASSERT_TRUE(node->set_parameter(rclcpp::Parameter("GridBased.enable_stage3", false)).successful);
+  EXPECT_EQ(raw, positions());
   planner.deactivate();
   planner.cleanup();
   costmap->on_cleanup(rclcpp_lifecycle::State());

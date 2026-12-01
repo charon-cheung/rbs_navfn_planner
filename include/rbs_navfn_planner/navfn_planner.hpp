@@ -29,6 +29,7 @@
 #include "nav2_core/global_planner.hpp"
 #include "nav2_core/planner_exceptions.hpp"
 #include "nav_msgs/msg/path.hpp"
+#include "std_msgs/msg/u_int64.hpp"
 #include "rbs_navfn_planner/navfn.hpp"
 #include "nav2_util/robot_utils.hpp"
 #include "nav2_util/lifecycle_node.hpp"
@@ -187,9 +188,12 @@ protected:
 
   rclcpp_lifecycle::LifecyclePublisher<nav_msgs::msg::Path>::SharedPtr raw_plan_pub_;
   rclcpp_lifecycle::LifecyclePublisher<nav_msgs::msg::Path>::SharedPtr smoothed_plan_pub_;
+  rclcpp_lifecycle::LifecyclePublisher<nav_msgs::msg::Path>::SharedPtr stage_2_plan_pub_;
+  rclcpp_lifecycle::LifecyclePublisher<std_msgs::msg::UInt64>::SharedPtr stage3_applied_count_pub_;
   std::mutex planner_mutex_;
   std::shared_ptr<nav2_costmap_2d::Costmap2DROS> costmap_ros_;
   bool enable_path_smoothing_{false};
+  bool enable_stage3_{false};
   rbs_navfn_smoother::SmoothingOptions smoothing_options_;
 
   // Global Costmap
@@ -213,6 +217,7 @@ protected:
 
   // Dynamic parameters handler
   rclcpp::node_interfaces::OnSetParametersCallbackHandle::SharedPtr dyn_params_handler_;
+  rclcpp::node_interfaces::PostSetParametersCallbackHandle::SharedPtr smoothing_switches_handler_;
 
   /**
    * @brief Callback executed when a paramter change is detected

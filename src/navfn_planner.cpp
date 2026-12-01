@@ -107,6 +107,8 @@ NavfnPlanner::configure(
   declare_parameter_if_not_declared(
     node, name + ".enable_path_smoothing", rclcpp::ParameterValue(false));
   node->get_parameter(name + ".enable_path_smoothing", enable_path_smoothing_);
+  declare_parameter_if_not_declared(node, name + ".enable_stage3", rclcpp::ParameterValue(false));
+  node->get_parameter(name + ".enable_stage3", enable_stage3_);
   declare_parameter_if_not_declared(node, name + ".use_rdp", rclcpp::ParameterValue(false));
   node->get_parameter(name + ".use_rdp", smoothing_options_.use_rdp);
   declare_parameter_if_not_declared(node, name + ".rdp_epsilon", rclcpp::ParameterValue(0.08));
@@ -128,11 +130,26 @@ NavfnPlanner::configure(
 
   raw_plan_pub_ = node->create_publisher<nav_msgs::msg::Path>("raw_plan", 1);
   smoothed_plan_pub_ = node->create_publisher<nav_msgs::msg::Path>("smoothed_plan", 1);
+  stage_2_plan_pub_ = node->create_publisher<nav_msgs::msg::Path>("stage_2_plan", 1);
+  stage3_applied_count_pub_ =
+    node->create_publisher<std_msgs::msg::UInt64>("stage3_applied_count", 10);
 
   // Create a planner based on the new costmap size
   planner_ = std::make_unique<NavFn>(
     costmap_->getSizeInCellsX(),
     costmap_->getSizeInCellsY());
+  // Apply both switches together after a successful commit, including while inactive.
+  smoothing_switches_handler_ = node->add_post_set_parameters_callback(
+    [this](const std::vector<rclcpp::Parameter> & parameters) {
+      std::lock_guard<std::mutex> lock(planner_mutex_);
+      for (const auto & parameter : parameters) {
+        if (parameter.get_name() == name_ + ".enable_path_smoothing") {
+          enable_path_smoothing_ = parameter.as_bool();
+        } else if (parameter.get_name() == name_ + ".enable_stage3") {
+          enable_stage3_ = parameter.as_bool();
+        }
+      }
+    });
 }
 
 void
@@ -143,6 +160,8 @@ NavfnPlanner::activate()
     name_.c_str());
   raw_plan_pub_->on_activate();
   smoothed_plan_pub_->on_activate();
+  stage_2_plan_pub_->on_activate();
+  stage3_applied_count_pub_->on_activate();
   // Add callback for dynamic parameters
   auto node = node_.lock();
   dyn_params_handler_ = node->add_on_set_parameters_callback(
@@ -162,6 +181,8 @@ NavfnPlanner::deactivate()
   dyn_params_handler_.reset();
   raw_plan_pub_->on_deactivate();
   smoothed_plan_pub_->on_deactivate();
+  stage_2_plan_pub_->on_deactivate();
+  stage3_applied_count_pub_->on_deactivate();
 }
 
 void
@@ -170,8 +191,14 @@ NavfnPlanner::cleanup()
   RCLCPP_INFO(
     logger_, "Cleaning up plugin %s of type NavfnPlanner",
     name_.c_str());
+  if (auto node = node_.lock(); node && smoothing_switches_handler_) {
+    node->remove_post_set_parameters_callback(smoothing_switches_handler_.get());
+  }
+  smoothing_switches_handler_.reset();
   raw_plan_pub_.reset();
   smoothed_plan_pub_.reset();
+  stage_2_plan_pub_.reset();
+  stage3_applied_count_pub_.reset();
   planner_.reset();
   costmap_ros_.reset();
 }
@@ -264,6 +291,7 @@ nav_msgs::msg::Path NavfnPlanner::createPlan(
       }
       if (publisher) {publisher->publish(path);}
     };
+  std::size_t stage3_applied_count = 0;
   if (enable_path_smoothing_) {
     enter(PlanStage::snapshot);
     const auto smoothing_start = std::chrono::steady_clock::now();
@@ -292,9 +320,13 @@ nav_msgs::msg::Path NavfnPlanner::createPlan(
     options.allow_unknown = allow_unknown_;
     options.use_final_approach_orientation = use_final_approach_orientation_;
     enter(PlanStage::smooth);
+    nav_msgs::msg::Path stage_2_path;
+    const bool stage_2_subscribed = stage_2_plan_pub_ &&
+      stage_2_plan_pub_->get_subscription_count() > 0;
     const auto process_start = std::chrono::steady_clock::now();
     auto result = rbs_navfn_smoother::processPath(
-      path, snapshot, footprint, options, cancel_checker, &start.pose, smoothing_start);
+      path, snapshot, footprint, options, cancel_checker, &start.pose, smoothing_start,
+      enable_stage3_, stage_2_subscribed ? &stage_2_path : nullptr, &stage3_applied_count);
     const auto finish = std::chrono::steady_clock::now();
     enter(PlanStage::finish);
     selected_path = result.reason;
@@ -317,12 +349,20 @@ nav_msgs::msg::Path NavfnPlanner::createPlan(
     }
     path = std::move(result.path);
     publish_plan(smoothed_plan_pub_);
+    if (!stage_2_path.poses.empty()) {
+      stage_2_plan_pub_->publish(stage_2_path);
+    }
   } else {
     selected_path = "raw";
     costmap_lock.unlock();
     publish_plan(raw_plan_pub_);
   }
 
+  if (stage3_applied_count_pub_) {
+    std_msgs::msg::UInt64 count;
+    count.data = stage3_applied_count;
+    stage3_applied_count_pub_->publish(count);
+  }
   enter(PlanStage::finish);
   status = "ok";
   return path;
@@ -689,11 +729,9 @@ NavfnPlanner::dynamicParametersCallback(std::vector<rclcpp::Parameter> parameter
   rcl_interfaces::msg::SetParametersResult result;
   auto smoothing = smoothing_options_;
   double tolerance = tolerance_;
-  bool enabled = enable_path_smoothing_;
   for (const auto & parameter : parameters) {
     const auto & name = parameter.get_name();
     if (name == name_ + ".tolerance") {tolerance = parameter.as_double();}
-    if (name == name_ + ".enable_path_smoothing") {enabled = parameter.as_bool();}
     if (name == name_ + ".use_rdp") {smoothing.use_rdp = parameter.as_bool();}
     if (name == name_ + ".rdp_epsilon") {smoothing.rdp_epsilon = parameter.as_double();}
     if (name == name_ + ".output_spacing") {smoothing.output_spacing = parameter.as_double();}
@@ -719,7 +757,6 @@ NavfnPlanner::dynamicParametersCallback(std::vector<rclcpp::Parameter> parameter
   }
   tolerance_ = tolerance;
   smoothing_options_ = smoothing;
-  enable_path_smoothing_ = enabled;
   for (auto parameter : parameters) {
     const auto & type = parameter.get_type();
     const auto & name = parameter.get_name();
